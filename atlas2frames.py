@@ -243,31 +243,10 @@ class Atlas:
                     else:  # movie clip / button: loops on the parent's clock
                         sf = t % n
                     
-                    # Compose the symbol transform with its registration-point offset.
-                    si_matrix = parse_matrix(si.get("M3D"))
-
-                    trp = si.get("TRP") or {}
-                    if isinstance(trp, dict):
-                        px = float(trp.get("x", 0))
-                        py = float(trp.get("y", 0))
-                    elif isinstance(trp, (list, tuple)) and len(trp) >= 2:
-                        px, py = float(trp[0]), float(trp[1])
-                    else:
-                        px = py = 0.0
-
-                    # Move the symbol's registration point to its local origin.
-                    pivot_offset = np.array([
-                        [1.0, 0.0, -px],
-                        [0.0, 1.0, -py],
-                        [0.0, 0.0, 1.0],
-                    ])
-
-                    matrix = si.get("MX", si.get("M3D"))
-
                     self.collect(
                         stl,
                         sf,
-                        M @ parse_matrix(matrix),
+                        M @ parse_matrix(si.get("MX", si.get("M3D"))),
                         combine_fx(fx, parse_fx(si.get("C"))),
                         out,
                         depth + 1,
@@ -325,12 +304,16 @@ class Atlas:
         )
 
 def safe(name):
-    # Use the final component of names such as "_EXPORT/Mono down".
-    name = str(name).replace("\\", "/").rsplit("/", 1)[-1]
+    parts = str(name).replace("\\", "/").split("/")
+    if parts and parts[0].casefold() == "_export":
+        parts = parts[1:]
 
-    # Turn spaces and punctuation into underscores.
-    name = re.sub(r"[^A-Za-z0-9]+", "_", name)
-    return name.strip("_").lower() or "anim"
+    safe_parts = [
+        re.sub(r"[^A-Za-z0-9 _-]+", "_", part).strip(" _")
+        for part in parts
+    ]
+    safe_parts = [part for part in safe_parts if part and part not in (".", "..")]
+    return "/".join(safe_parts) or "anim"
 
 
 def process(folder, outdir, args):
@@ -338,9 +321,38 @@ def process(folder, outdir, args):
     atlas = Atlas(folder, rot_cw=args.rot_cw)
     main = atlas.main_timeline()
 
+    placement_candidates = {}
+    for layer in main.get("L", []):
+        for frame in layer.get("FR", []):
+            for element in frame.get("E", []):
+                si = element.get("SI")
+                if not si:
+                    continue
+                placement_candidates.setdefault(si["SN"], []).append((
+                    parse_matrix(si.get("MX", si.get("M3D"))),
+                    parse_fx(si.get("C")),
+                ))
+
+    placements = {}
+    for symbol_name, candidates in placement_candidates.items():
+        unique = []
+        for matrix, fx in candidates:
+            if not any(
+                np.allclose(matrix, existing_matrix) and fx == existing_fx
+                for existing_matrix, existing_fx in unique
+            ):
+                unique.append((matrix, fx))
+        if len(unique) > 1:
+            atlas.warn(
+                "placement:" + symbol_name,
+                f"symbol '{symbol_name}' has multiple main-timeline placements; "
+                "using the first",
+            )
+        placements[symbol_name] = unique[0]
     
     # Discover animations to export: (name, timeline, start, end)
     anims = []
+    anim_placements = {}
 
     if args.symbol:
         # Explicitly requested symbol.
@@ -356,6 +368,9 @@ def process(folder, outdir, args):
             0,
             atlas.tl_len(sym["TL"]),
         ))
+        anim_placements[args.symbol] = placements.get(
+            args.symbol, (np.eye(3), IDENT_FX)
+        )
 
     elif args.whole:
         # Explicitly export the main timeline.
@@ -374,7 +389,10 @@ def process(folder, outdir, args):
         ):
             normalized_name = symbol_name.replace("\\", "/")
 
-            if not normalized_name.casefold().startswith("_export/"):
+            if (
+                not normalized_name.casefold().startswith("_export/")
+                and "/" not in normalized_name
+            ):
                 continue
 
             tl = sym.get("TL")
@@ -387,6 +405,33 @@ def process(folder, outdir, args):
                 0,
                 atlas.tl_len(tl),
             ))
+            anim_placements[symbol_name] = placements.get(
+                symbol_name, (np.eye(3), IDENT_FX)
+            )
+
+        # Some files, such as GF's, reference named animation symbols directly
+        # from the main timeline instead of marking them with an _EXPORT path.
+        if not anims:
+            main_symbols = {
+                element["SI"]["SN"]
+                for layer in main.get("L", [])
+                for frame in layer.get("FR", [])
+                for element in frame.get("E", [])
+                if "SI" in element
+            }
+            for symbol_name in sorted(main_symbols, key=str.casefold):
+                sym = atlas.symbols.get(symbol_name)
+                tl = sym.get("TL") if sym else None
+                if isinstance(tl, dict):
+                    anims.append((
+                        symbol_name,
+                        tl,
+                        0,
+                        atlas.tl_len(tl),
+                    ))
+                    anim_placements[symbol_name] = placements.get(
+                        symbol_name, (np.eye(3), IDENT_FX)
+                    )
 
         # Fall back to frame labels if no exported symbols exist.
         if not anims:
@@ -430,8 +475,12 @@ def process(folder, outdir, args):
     # flatten every frame into draw lists
     flat = {}
     for n, tl, s, e in anims:
-        flat[n] = [(lambda t: (lambda o: (atlas.collect(tl, t, np.eye(3), IDENT_FX, o), o)[1])([]))(t)
-                   for t in range(s, e)]
+        matrix, fx = anim_placements.get(n, (np.eye(3), IDENT_FX))
+        flat[n] = []
+        for t in range(s, e):
+            draws = []
+            atlas.collect(tl, t, matrix, fx, draws)
+            flat[n].append(draws)
     bounds = {n: [atlas.draws_bounds(d) for d in frames] for n, frames in flat.items()}
 
     def union(bs):
@@ -466,19 +515,21 @@ def process(folder, outdir, args):
         W = max(1, right - ox)
         H = max(1, bottom - oy)
 
-        # Create a clean, unique folder name.
-        base = safe(n)
+        # Create a clean, unique folder path.
+        path_parts = safe(n).split("/")
+        base = path_parts[-1]
+        parent_parts = path_parts[:-1]
         candidate = base
         suffix = 2
 
-        while candidate.casefold() in used_names:
+        while "/".join((*parent_parts, candidate)).casefold() in used_names:
             candidate = f"{base}_{suffix}"
             suffix += 1
 
-        used_names.add(candidate.casefold())
+        used_names.add("/".join((*parent_parts, candidate)).casefold())
 
         # One folder per animation; filenames include the animation name.
-        fd = outdir / candidate
+        fd = outdir.joinpath(*parent_parts, candidate)
         fd.mkdir(parents=True, exist_ok=True)
 
         for i, draws in enumerate(flat[n]):
@@ -502,8 +553,13 @@ def main():
     ap.add_argument("--frames", action="store_true", help="also save individual frame PNGs")
     ap.add_argument("--scale", type=float, default=1.0, help="output scale (default 1.0)")
     ap.add_argument("--pad", type=int, default=2, help="padding around frames in px (default 2)")
-    ap.add_argument("--global-bounds", action="store_true",
-                    help="use one cell size/origin for ALL animations (keeps the character anchored)")
+    bounds = ap.add_mutually_exclusive_group()
+    bounds.add_argument("--global-bounds", dest="global_bounds", action="store_true",
+                        help="use one cell size/origin for all animations (default)")
+    bounds.add_argument("--local-bounds", "--no-global-bounds", dest="global_bounds",
+                        action="store_false",
+                        help="fit each animation to its own bounds (may require offsets)")
+    ap.set_defaults(global_bounds=True)
     ap.add_argument("--rot-cw", action="store_true",
                     help="flip the un-rotation direction if rotated sprites come out sideways")
     args = ap.parse_args()
