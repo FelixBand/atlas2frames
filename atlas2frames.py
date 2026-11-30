@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
 """
-atlas2sheet.py - Rebuild Adobe Animate texture-atlas animations into
-frame-by-frame PNGs.
+atlas2frames.py - Rebuild Adobe Animate texture-atlas animations into
+frame-by-frame PNGs.  One file: GUI + command line.
+
+    python atlas2frames.py                      # no arguments -> opens the GUI
+    python atlas2frames.py <folder> -o out      # command line
+    python atlas2frames.py <folder> --list      # show what was found
 
 Input : a folder containing Animation.json + spritemap1.json/png, spritemap2.json/png ...
         (or any parent folder; every Animation.json found below it is processed)
-Output: per animation -> <name>_sheet.png, <name>_sheet.json, and optionally frames/<name>/0000.png ...
+Output: <out>/<library folders>/<Name>/<Name>0000.png ...   (e.g. Hypno Sprites/AIdle/AIdle0000.png)
 
-Requires: pip install pillow numpy
-
-Examples
-    python atlas2sheet.py "path\\to\\goldp1\\atlas" -o out --list
-    python atlas2sheet.py "path\\to\\goldp1\\atlas" -o out --frames
-    python atlas2sheet.py "path\\to\\characters" -o out --global-bounds --scale 1
+Requires: pip install pillow numpy      (GUI also needs: pip install PyQt6)
 """
 import argparse
 import json
@@ -20,6 +19,7 @@ import math
 import re
 import sys
 from bisect import bisect_right
+from collections import namedtuple
 from pathlib import Path
 
 import numpy as np
@@ -316,243 +316,969 @@ def safe(name):
     return "/".join(safe_parts) or "anim"
 
 
-def process(folder, outdir, args):
-    print(f"\n== {folder}")
-    atlas = Atlas(folder, rot_cw=args.rot_cw)
-    main = atlas.main_timeline()
+# ---------------------------------------------------------------------------
+# Discovery / export
+# ---------------------------------------------------------------------------
+Anim = namedtuple("Anim", "name tl start end placement default")
 
-    placement_candidates = {}
+_GENERIC = re.compile(r"^(symbol|bitmap)\s*\d+(\s+copy(\s+\d+)?)?$", re.I)
+_HELPER_FOLDERS = ("_misc", "_bta_stuff", "duplicate")
+
+
+def find_atlases(root):
+    """Every folder at or below `root` that holds an Animation.json."""
+    return sorted({p.parent for p in Path(root).rglob("Animation.json")})
+
+
+def main_placements(atlas, main):
+    """First main-timeline placement (matrix, fx) of every symbol used there."""
+    candidates = {}
+    multi = set()
     for layer in main.get("L", []):
         for frame in layer.get("FR", []):
             for element in frame.get("E", []):
                 si = element.get("SI")
                 if not si:
                     continue
-                placement_candidates.setdefault(si["SN"], []).append((
+                candidates.setdefault(si["SN"], []).append((
                     parse_matrix(si.get("MX", si.get("M3D"))),
                     parse_fx(si.get("C")),
                 ))
 
     placements = {}
-    for symbol_name, candidates in placement_candidates.items():
+    for symbol_name, cands in candidates.items():
         unique = []
-        for matrix, fx in candidates:
+        for matrix, fx in cands:
             if not any(
                 np.allclose(matrix, existing_matrix) and fx == existing_fx
                 for existing_matrix, existing_fx in unique
             ):
                 unique.append((matrix, fx))
         if len(unique) > 1:
-            atlas.warn(
-                "placement:" + symbol_name,
-                f"symbol '{symbol_name}' has multiple main-timeline placements; "
-                "using the first",
-            )
+            multi.add(symbol_name)
         placements[symbol_name] = unique[0]
-    
-    # Discover animations to export: (name, timeline, start, end)
-    anims = []
-    anim_placements = {}
+    return placements, multi
 
-    if args.symbol:
-        # Explicitly requested symbol.
-        sym = atlas.symbols.get(args.symbol)
-        if not sym:
-            raise SystemExit(
-                f"Symbol '{args.symbol}' not found. "
-                f"Available: {', '.join(atlas.symbols)}"
-            )
-        anims.append((
-            args.symbol,
-            sym["TL"],
-            0,
-            atlas.tl_len(sym["TL"]),
-        ))
-        anim_placements[args.symbol] = placements.get(
-            args.symbol, (np.eye(3), IDENT_FX)
-        )
 
-    elif args.whole:
-        # Explicitly export the main timeline.
-        anims.append((
-            atlas.an.get("SN") or "main",
-            main,
-            0,
-            atlas.tl_len(main),
-        ))
+def placements_are_stage_layout(placements, limit=1000):
+    """True when the main timeline just scatters the animations across the stage.
 
+    In those files (e.g. goldp1) every symbol sits at an arbitrary stage position,
+    so applying the placement makes each animation land somewhere different and
+    blows up any shared canvas. Small offsets (e.g. GF's tweaks) are not a layout.
+    """
+    xs = [m[0][0, 2] for m in placements.values()]
+    ys = [m[0][1, 2] for m in placements.values()]
+    if not xs:
+        return False
+    return max(max(xs) - min(xs), max(ys) - min(ys)) > limit
+
+
+_PART = re.compile(r"^(.*\S)\s+(body first|body|head alt|head)$", re.I)
+
+
+def _looks_like_animation(name):
+    """Heuristic: library-folder symbol that is a real animation, not a loose part."""
+    parts = name.replace("\\", "/").split("/")
+    if _GENERIC.match(parts[-1].strip()):
+        return False
+    return not parts[0].casefold().startswith(_HELPER_FOLDERS)
+
+
+def discover(atlas, symbol=None, whole=False, everything=True, placement="auto"):
+    """List every animation an atlas can export, as Anim tuples.
+
+    Nothing is dropped: library-folder symbols, root-level symbols, main-timeline
+    frame labels and the main timeline itself are all returned. `Anim.default` marks
+    the ones that are probably what you want (real animations rather than loose parts);
+    front ends tick those by default.
+
+    symbol -> only that symbol;  whole -> only the main timeline;
+    everything=False -> only the entries with default=True.
+    placement: "use" applies each symbol's main-timeline position/scale, "ignore"
+    draws every animation at its own origin, "auto" ignores them only when the main
+    timeline is just a stage layout (see placements_are_stage_layout).
+    """
+    main = atlas.main_timeline()
+    placements, multi = main_placements(atlas, main)
+    if placement == "auto":
+        placement = "ignore" if placements_are_stage_layout(placements) else "use"
+    if placement == "ignore":
+        placements = {}
     else:
-        # Prefer named exported symbols, such as "_EXPORT/Mono down".
-        for symbol_name, sym in sorted(
-            atlas.symbols.items(),
-            key=lambda item: item[0].casefold(),
-        ):
-            normalized_name = symbol_name.replace("\\", "/")
+        for name in sorted(multi):
+            atlas.warn("placement:" + name, f"symbol '{name}' has multiple "
+                       "main-timeline placements; using the first")
+    ident = (np.eye(3), IDENT_FX)
+    main_name = atlas.an.get("SN") or "main"
 
-            if (
-                not normalized_name.casefold().startswith("_export/")
-                and "/" not in normalized_name
-            ):
-                continue
+    def sym_anim(name, default):
+        tl = atlas.symbols[name]["TL"]
+        return Anim(name, tl, 0, atlas.tl_len(tl), placements.get(name, ident), default)
 
-            tl = sym.get("TL")
-            if not isinstance(tl, dict):
-                continue
+    if symbol:
+        if symbol not in atlas.symbols:
+            raise SystemExit(f"Symbol '{symbol}' not found. "
+                             f"Available: {', '.join(atlas.symbols)}")
+        return [sym_anim(symbol, True)]
+    if whole:
+        return [Anim(main_name, main, 0, atlas.tl_len(main), ident, True)]
 
-            anims.append((
-                symbol_name,
-                tl,
-                0,
-                atlas.tl_len(tl),
-            ))
-            anim_placements[symbol_name] = placements.get(
-                symbol_name, (np.eye(3), IDENT_FX)
-            )
+    in_main = {
+        e["SI"]["SN"]
+        for layer in main.get("L", [])
+        for frame in layer.get("FR", [])
+        for e in frame.get("E", [])
+        if "SI" in e
+    }
+    lib, root = [], []
+    for name, sym in sorted(atlas.symbols.items(), key=lambda kv: kv[0].casefold()):
+        if not isinstance(sym.get("TL"), dict):
+            continue
+        if "/" in name.replace("\\", "/"):
+            lib.append(sym_anim(name, _looks_like_animation(name)))
+        else:
+            root.append(name)
 
-        # Some files, such as GF's, reference named animation symbols directly
-        # from the main timeline instead of marking them with an _EXPORT path.
-        if not anims:
-            main_symbols = {
-                element["SI"]["SN"]
-                for layer in main.get("L", [])
-                for frame in layer.get("FR", [])
-                for element in frame.get("E", [])
-                if "SI" in element
-            }
-            for symbol_name in sorted(main_symbols, key=str.casefold):
-                sym = atlas.symbols.get(symbol_name)
-                tl = sym.get("TL") if sym else None
-                if isinstance(tl, dict):
-                    anims.append((
-                        symbol_name,
-                        tl,
-                        0,
-                        atlas.tl_len(tl),
-                    ))
-                    anim_placements[symbol_name] = placements.get(
-                        symbol_name, (np.eye(3), IDENT_FX)
-                    )
+    # Root-level symbols (GF-style): only the ones the main timeline plays directly
+    # are ticked, and only when the library has no real animations of its own.
+    have_lib = any(a.default for a in lib)
+    root_anims = [sym_anim(n, (not have_lib) and n in in_main and not _GENERIC.match(n))
+                  for n in root]
 
-        # Fall back to frame labels if no exported symbols exist.
-        if not anims:
-            labels = atlas.labels(main)
+    # "X body" / "X head" / "X body first" pieces of an existing "X" are loose parts.
+    names = {a.name.casefold() for a in lib}
 
-            if labels:
-                seen = {}
-                for label, start, end in labels:
-                    seen[label] = seen.get(label, 0) + 1
-                    name = (
-                        label if seen[label] == 1
-                        else f"{label}_{seen[label]}"
-                    )
-                    anims.append((name, main, start, end))
-            else:
-                anims.append((
-                    atlas.an.get("SN") or "main",
-                    main,
-                    0,
-                    atlas.tl_len(main),
-                ))
+    def is_part(a):
+        m = _PART.match(a.name)
+        return bool(m) and m.group(1).casefold() in names
 
-    if args.only:
-        anims = [
-            a for a in anims
-            if any(
-                term.casefold() in a[0].casefold()
-                or term.casefold() in safe(a[0]).casefold()
-                for term in args.only
-            )
-        ]
+    lib = [a._replace(default=False) if is_part(a) else a for a in lib]
 
-    if args.list:
-        for name, _, start, end in anims:
-            print(
-                f"  {safe(name):30s} "
-                f"frames {start}-{end - 1} ({end - start} frames)"
-            )
-        return
+    anims = lib + root_anims
+    have_syms = any(a.default for a in anims)
 
-    # flatten every frame into draw lists
-    flat = {}
-    for n, tl, s, e in anims:
-        matrix, fx = anim_placements.get(n, (np.eye(3), IDENT_FX))
-        flat[n] = []
-        for t in range(s, e):
-            draws = []
-            atlas.collect(tl, t, matrix, fx, draws)
-            flat[n].append(draws)
-    bounds = {n: [atlas.draws_bounds(d) for d in frames] for n, frames in flat.items()}
+    labels = atlas.labels(main)
+    seen = {}
+    for label, start, end in labels:
+        seen[label] = seen.get(label, 0) + 1
+        nm = label if seen[label] == 1 else f"{label}_{seen[label]}"
+        anims.append(Anim(f"Frame labels/{nm}", main, start, end, ident,
+                          not have_syms))
+    have_any = any(a.default for a in anims)
+    anims.append(Anim(f"Main timeline/{main_name}", main, 0, atlas.tl_len(main), ident,
+                      not have_any))
 
-    def union(bs):
-        bs = [b for b in bs if b]
-        if not bs:
-            return None
-        return (min(b[0] for b in bs), min(b[1] for b in bs),
-                max(b[2] for b in bs), max(b[3] for b in bs))
+    # Un-foldered entries first, then folders; stable otherwise.
+    anims.sort(key=lambda a: ("/" in safe(a.name), safe(a.name).casefold()))
+    return anims if everything else [a for a in anims if a.default]
 
-    gb = union([b for bl in bounds.values() for b in bl]) if args.global_bounds else None
+
+def filter_anims(anims, terms):
+    if not terms:
+        return anims
+    return [
+        a for a in anims
+        if any(t.casefold() in a.name.casefold() or t.casefold() in safe(a.name).casefold()
+               for t in terms)
+    ]
+
+
+def build_draws(atlas, anim):
+    """Draw list for every frame of one animation."""
+    matrix, fx = anim.placement
+    frames = []
+    for t in range(anim.start, anim.end):
+        draws = []
+        atlas.collect(anim.tl, t, matrix, fx, draws)
+        frames.append(draws)
+    return frames
+
+
+def union_bounds(bs):
+    bs = [b for b in bs if b]
+    if not bs:
+        return None
+    return (min(b[0] for b in bs), min(b[1] for b in bs),
+            max(b[2] for b in bs), max(b[3] for b in bs))
+
+
+def canvas_for(b, scale, pad):
+    """(W, H, ox, oy) of the output canvas for bounds b."""
+    ox = math.floor(b[0] * scale) - pad
+    oy = math.floor(b[1] * scale) - pad
+    right = math.ceil(b[2] * scale) + pad
+    bottom = math.ceil(b[3] * scale) + pad
+    return max(1, right - ox), max(1, bottom - oy), ox, oy
+
+
+def export_anims(atlas, anims, outdir, *, scale=1.0, pad=2, global_bounds=True,
+                 keep_folders=True, apng=False, sheet=False, fps=None,
+                 progress=None, cancelled=None, log=print):
+    """Render and save the given animations; returns the number of frames written.
+
+    Layout: <outdir>/<library folders>/<Name>/<Name>0000.png ...
+    progress(done, total) and cancelled() are optional callbacks for UIs.
+    """
+    outdir = Path(outdir)
+    fps = fps or atlas.fps or 24
+    flat = {a.name: build_draws(atlas, a) for a in anims}
+    bounds = {n: [atlas.draws_bounds(d) for d in fr] for n, fr in flat.items()}
+    gb = union_bounds([b for bl in bounds.values() for b in bl]) if global_bounds else None
+    total = sum(len(f) for f in flat.values())
+    done = 0
+    used = set()
     outdir.mkdir(parents=True, exist_ok=True)
 
-    
-    
-    used_names = set()
-
-    for n, _, s, e in anims:
-        b = gb or union(bounds[n])
-
+    for a in anims:
+        if cancelled and cancelled():
+            log("Cancelled.")
+            break
+        n = a.name
+        b = gb or union_bounds(bounds[n])
         if not b:
-            print(f"  - {safe(n)}: empty, skipped")
+            log(f"  - {safe(n)}: empty, skipped")
+            done += len(flat[n])
             continue
+        W, H, ox, oy = canvas_for(b, scale, pad)
 
-        sc = args.scale
-
-        # Calculate a consistent canvas for every frame of this animation.
-        ox = math.floor(b[0] * sc) - args.pad
-        oy = math.floor(b[1] * sc) - args.pad
-        right = math.ceil(b[2] * sc) + args.pad
-        bottom = math.ceil(b[3] * sc) + args.pad
-
-        W = max(1, right - ox)
-        H = max(1, bottom - oy)
-
-        # Create a clean, unique folder path.
-        path_parts = safe(n).split("/")
-        base = path_parts[-1]
-        parent_parts = path_parts[:-1]
-        candidate = base
-        suffix = 2
-
-        while "/".join((*parent_parts, candidate)).casefold() in used_names:
-            candidate = f"{base}_{suffix}"
-            suffix += 1
-
-        used_names.add("/".join((*parent_parts, candidate)).casefold())
-
-        # One folder per animation; filenames include the animation name.
-        fd = outdir.joinpath(*parent_parts, candidate)
+        parts = safe(n).split("/")
+        base, parents = parts[-1], (parts[:-1] if keep_folders else [])
+        cand, k = base, 2
+        while "/".join((*parents, cand)).casefold() in used:
+            cand, k = f"{base}_{k}", k + 1
+        used.add("/".join((*parents, cand)).casefold())
+        fd = outdir.joinpath(*parents, cand)
         fd.mkdir(parents=True, exist_ok=True)
 
+        frames, stopped = [], False
         for i, draws in enumerate(flat[n]):
-            frame = atlas.render(draws, W, H, ox, oy, sc)
-            frame.save(fd / f"{candidate}{i:04d}.png")
+            if cancelled and cancelled():
+                stopped = True
+                break
+            img = atlas.render(draws, W, H, ox, oy, scale)
+            img.save(fd / f"{cand}{i:04d}.png")
+            if apng or sheet:
+                frames.append(img)
+            done += 1
+            if progress:
+                progress(done, total)
+        if stopped:
+            log("Cancelled.")
+            break
 
-        print(
-            f"  + {candidate}: {len(flat[n])} frames "
-            f"({W}x{H}) -> {fd}"
-        )
+        if apng and frames:
+            frames[0].save(fd / f"{cand}.apng", save_all=True, append_images=frames[1:],
+                           duration=round(1000 / fps), loop=0, disposal=1)
+        if sheet and frames:
+            cols = math.ceil(math.sqrt(len(frames)))
+            rows = math.ceil(len(frames) / cols)
+            img = Image.new("RGBA", (cols * W, rows * H), (0, 0, 0, 0))
+            meta = {"name": cand, "fps": fps, "cell": [W, H], "frames": []}
+            for i, fr in enumerate(frames):
+                x, y = (i % cols) * W, (i // cols) * H
+                img.alpha_composite(fr, (x, y))
+                meta["frames"].append({"index": i, "x": x, "y": y, "w": W, "h": H})
+            img.save(fd / f"{cand}_sheet.png")
+            with open(fd / f"{cand}_sheet.json", "w", encoding="utf-8") as f:
+                json.dump(meta, f, indent=2)
+        log(f"  + {'/'.join((*parents, cand))}: {len(flat[n])} frames ({W}x{H})")
+    return done
 
 
-def main():
-    ap = argparse.ArgumentParser(description="Rebuild Animate texture-atlas animations into sprite sheets.")
-    ap.add_argument("input", help="atlas folder, or a parent folder to search recursively")
+def process(folder, outdir, args):
+    print(f"\n== {folder}")
+    atlas = Atlas(folder, rot_cw=args.rot_cw)
+    anims = discover(atlas, symbol=args.symbol, whole=args.whole,
+                     everything=args.all or bool(args.only),
+                     placement=args.placement)
+    anims = filter_anims(anims, args.only)
+
+    if args.list:
+        for a in anims:
+            mark = " " if a.default else "-"
+            print(f" {mark} {safe(a.name):40s} frames {a.start}-{a.end - 1} "
+                  f"({a.end - a.start} frames)")
+        if not args.all and not args.only and not (args.symbol or args.whole):
+            extra = len(discover(atlas)) - len(anims)
+            if extra:
+                print(f"  ({extra} more helper/part entries hidden; use --all to include them)")
+        return
+
+    export_anims(atlas, anims, outdir, scale=args.scale, pad=args.pad,
+                 global_bounds=args.global_bounds, keep_folders=not args.flat,
+                 apng=args.apng, sheet=args.sheet, fps=args.fps)
+
+
+
+def _build_gui(initial=None):
+    import traceback
+
+    from PyQt6.QtCore import QObject, QSettings, Qt, QThread, QTimer, QUrl, pyqtSignal
+    from PyQt6.QtGui import QBrush, QColor, QDesktopServices, QImage, QPainter, QPixmap
+    from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox,
+                                 QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
+                                 QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
+                                 QPlainTextEdit, QProgressBar, QPushButton, QSlider,
+                                 QSpinBox, QSplitter, QToolButton, QTreeWidget,
+                                 QTreeWidgetItem, QVBoxLayout, QWidget)
+
+    IDX = Qt.ItemDataRole.UserRole
+    BACKGROUNDS = ["Checkerboard", "Dark", "Light", "Green screen", "Magenta"]
+
+
+    class Preview(QWidget):
+        """Shows one frame over a selectable background, scaled to fit."""
+
+        def __init__(self):
+            super().__init__()
+            self.setMinimumSize(280, 280)
+            self.pix = None
+            self.bg = "Checkerboard"
+            tile = QPixmap(16, 16)
+            tile.fill(QColor(200, 200, 200))
+            p = QPainter(tile)
+            p.fillRect(0, 0, 8, 8, QColor(150, 150, 150))
+            p.fillRect(8, 8, 8, 8, QColor(150, 150, 150))
+            p.end()
+            self.tile = tile
+
+        def set_image(self, pil_img):
+            if pil_img is None:
+                self.pix = None
+            else:
+                data = pil_img.tobytes("raw", "RGBA")
+                qi = QImage(data, pil_img.width, pil_img.height, 4 * pil_img.width,
+                            QImage.Format.Format_RGBA8888).copy()
+                self.pix = QPixmap.fromImage(qi)
+            self.update()
+
+        def set_background(self, name):
+            self.bg = name
+            self.update()
+
+        def paintEvent(self, _):
+            p = QPainter(self)
+            colors = {"Dark": "#202020", "Light": "#f0f0f0",
+                      "Green screen": "#00b140", "Magenta": "#ff00ff"}
+            if self.bg in colors:
+                p.fillRect(self.rect(), QColor(colors[self.bg]))
+            else:
+                p.fillRect(self.rect(), QBrush(self.tile))
+            if self.pix:
+                p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+                area = self.rect().adjusted(6, 6, -6, -6)
+                k = min(area.width() / self.pix.width(), area.height() / self.pix.height(), 4.0)
+                w, h = int(self.pix.width() * k), int(self.pix.height() * k)
+                p.drawPixmap(area.center().x() - w // 2, area.center().y() - h // 2, w, h, self.pix)
+            p.end()
+
+
+    class ExportWorker(QObject):
+        log = pyqtSignal(str)
+        progress = pyqtSignal(int, int)
+        finished = pyqtSignal(int, str)  # frames written, error text ('' if ok)
+
+        def __init__(self, atlas, anims, outdir, opts):
+            super().__init__()
+            self.atlas, self.anims, self.outdir, self.opts = atlas, anims, outdir, opts
+            self._cancel = False
+
+        def cancel(self):
+            self._cancel = True
+
+        def run(self):
+            try:
+                n = export_anims(
+                    self.atlas, self.anims, self.outdir,
+                    progress=lambda d, t: self.progress.emit(d, t),
+                    cancelled=lambda: self._cancel,
+                    log=self.log.emit, **self.opts)
+                self.finished.emit(n, "")
+            except Exception:
+                self.finished.emit(0, traceback.format_exc())
+
+
+    class MainWindow(QMainWindow):
+        def __init__(self):
+            super().__init__()
+            self.setWindowTitle("Atlas to Frames")
+            self.resize(1100, 740)
+            self.setAcceptDrops(True)
+            self.settings = QSettings("atlas2frames", "gui")
+
+            self.atlas = None
+            self.atlas_folders = []
+            self.anims = []
+            self.draws, self.bounds = {}, {}      # lazy caches, keyed by anim index
+            self.frame_cache = {}
+            self.canvas = None
+            self.cur = None                       # anim index being previewed
+            self.thread = self.worker = None
+            self._rot = None
+            self.timer = QTimer(self, timeout=self.next_frame)
+
+            self.build_ui()
+            self.load_settings()
+            self.statusBar().showMessage("Choose an atlas folder (or drop one onto the window).")
+
+        # ---- UI ---------------------------------------------------------------
+        def build_ui(self):
+            self.path_edit = QLineEdit()
+            self.path_edit.setPlaceholderText("Folder containing Animation.json + spritemap*.json/png")
+            self.path_edit.editingFinished.connect(self.path_edited)
+            browse = QPushButton("Browse…")
+            browse.clicked.connect(self.browse_atlas)
+            self.atlas_combo = QComboBox()
+            self.atlas_combo.setVisible(False)
+            self.atlas_combo.currentIndexChanged.connect(lambda _: self.reload_atlas())
+
+            top = QHBoxLayout()
+            top.addWidget(QLabel("Atlas:"))
+            top.addWidget(self.path_edit, 1)
+            top.addWidget(browse)
+
+            self.filter = QLineEdit()
+            self.filter.setPlaceholderText("Filter animations…")
+            self.filter.setClearButtonEnabled(True)
+            self.filter.textChanged.connect(self.apply_filter)
+            self.tree = QTreeWidget()
+            self.tree.setHeaderLabels(["Animation", "Frames"])
+            self.tree.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+            self.tree.header().setStretchLastSection(False)
+            self.tree.header().setSectionResizeMode(0, self.tree.header().ResizeMode.Stretch)
+            self.tree.currentItemChanged.connect(self.current_changed)
+            self.tree.itemChanged.connect(self.items_changed)
+            btns = {}
+            row = QHBoxLayout()
+            for text, fn in (("All", lambda: self.set_all(True)), ("None", lambda: self.set_all(False)),
+                             ("Invert", self.invert), ("Recommended", self.recommended)):
+                b = QPushButton(text)
+                b.clicked.connect(fn)
+                row.addWidget(b)
+            row.addStretch(1)
+            self.count_label = QLabel("")
+            lrow = QHBoxLayout()
+            lrow.addWidget(self.count_label)
+            lrow.addStretch(1)
+            self.expand_btn = QPushButton("Expand / collapse")
+            self.expand_btn.clicked.connect(self.toggle_expand)
+            lrow.addWidget(self.expand_btn)
+
+            left = QWidget()
+            lv = QVBoxLayout(left)
+            lv.setContentsMargins(0, 0, 0, 0)
+            lv.addWidget(self.atlas_combo)
+            lv.addWidget(self.filter)
+            lv.addWidget(self.tree, 1)
+            lv.addLayout(row)
+            lv.addLayout(lrow)
+
+            self.preview = Preview()
+            self.play_btn = QToolButton()
+            self.play_btn.setText("Pause")
+            self.play_btn.clicked.connect(self.toggle_play)
+            self.slider = QSlider(Qt.Orientation.Horizontal)
+            self.slider.valueChanged.connect(self.show_frame)
+            self.frame_label = QLabel("–")
+            self.fps_spin = QSpinBox()
+            self.fps_spin.setRange(1, 240)
+            self.fps_spin.setValue(24)
+            self.fps_spin.setSuffix(" fps")
+            self.fps_spin.valueChanged.connect(self.fps_changed)
+            self.bg_combo = QComboBox()
+            self.bg_combo.addItems(BACKGROUNDS)
+            self.bg_combo.currentTextChanged.connect(self.preview.set_background)
+            ctl = QHBoxLayout()
+            ctl.addWidget(self.play_btn)
+            ctl.addWidget(self.slider, 1)
+            ctl.addWidget(self.frame_label)
+            ctl.addWidget(self.fps_spin)
+            ctl.addWidget(self.bg_combo)
+
+            self.scale_spin = QDoubleSpinBox()
+            self.scale_spin.setRange(0.05, 16)
+            self.scale_spin.setSingleStep(0.25)
+            self.scale_spin.setValue(1.0)
+            self.scale_spin.valueChanged.connect(self.options_changed)
+            self.pad_spin = QSpinBox()
+            self.pad_spin.setRange(0, 512)
+            self.pad_spin.setValue(2)
+            self.pad_spin.valueChanged.connect(self.options_changed)
+            self.place_combo = QComboBox()
+            self.place_combo.addItems(["Auto", "Use main-timeline offsets", "Ignore offsets (own origin)"])
+            self.place_combo.currentIndexChanged.connect(lambda _: self.reload_atlas(keep=True))
+            self.global_cb = QCheckBox("Same canvas size for all (keeps character anchored)")
+            self.global_cb.setChecked(True)
+            self.global_cb.toggled.connect(self.options_changed)
+            self.folders_cb = QCheckBox("Mirror library folders (Hypno Sprites/AIdle/…)")
+            self.folders_cb.setChecked(True)
+            self.rot_cb = QCheckBox("Flip rotated-sprite direction")
+            self.rot_cb.toggled.connect(lambda _: self.reload_atlas(keep=True))
+            self.apng_cb = QCheckBox("Also save animated PNG (.apng)")
+            self.sheet_cb = QCheckBox("Also save sprite sheet + JSON")
+            self.open_cb = QCheckBox("Open folder when done")
+            self.open_cb.setChecked(True)
+
+            opts = QGroupBox("Options")
+            form = QFormLayout(opts)
+            form.addRow("Scale:", self.scale_spin)
+            form.addRow("Padding:", self.pad_spin)
+            form.addRow("Positioning:", self.place_combo)
+            for w in (self.global_cb, self.folders_cb, self.rot_cb, self.apng_cb,
+                      self.sheet_cb, self.open_cb):
+                form.addRow(w)
+
+            self.out_edit = QLineEdit()
+            out_btn = QPushButton("Browse…")
+            out_btn.clicked.connect(self.browse_out)
+            out_row = QHBoxLayout()
+            out_row.addWidget(QLabel("Output:"))
+            out_row.addWidget(self.out_edit, 1)
+            out_row.addWidget(out_btn)
+
+            self.export_btn = QPushButton("Export selected")
+            self.export_btn.setDefault(True)
+            self.export_btn.setEnabled(False)
+            self.export_btn.clicked.connect(self.start_export)
+            self.cancel_btn = QPushButton("Cancel")
+            self.cancel_btn.setEnabled(False)
+            self.cancel_btn.clicked.connect(self.cancel_export)
+            self.bar = QProgressBar()
+            run_row = QHBoxLayout()
+            run_row.addWidget(self.bar, 1)
+            run_row.addWidget(self.cancel_btn)
+            run_row.addWidget(self.export_btn)
+
+            self.log = QPlainTextEdit()
+            self.log.setReadOnly(True)
+            self.log.setMaximumHeight(110)
+            self.log.setPlaceholderText("Log")
+
+            right = QWidget()
+            rv = QVBoxLayout(right)
+            rv.setContentsMargins(0, 0, 0, 0)
+            rv.addWidget(self.preview, 1)
+            rv.addLayout(ctl)
+            rv.addWidget(opts)
+
+            split = QSplitter()
+            split.addWidget(left)
+            split.addWidget(right)
+            split.setStretchFactor(0, 2)
+            split.setStretchFactor(1, 3)
+
+            central = QWidget()
+            v = QVBoxLayout(central)
+            v.addLayout(top)
+            v.addWidget(split, 1)
+            v.addLayout(out_row)
+            v.addLayout(run_row)
+            v.addWidget(self.log)
+            self.setCentralWidget(central)
+
+        # ---- settings -----------------------------------------------------------
+        def load_settings(self):
+            s = self.settings
+            self.out_edit.setText(s.value("out", "", str))
+            self.scale_spin.setValue(float(s.value("scale", 1.0)))
+            self.pad_spin.setValue(int(s.value("pad", 2)))
+            for key, cb, default in (("global", self.global_cb, True), ("folders", self.folders_cb, True),
+                                     ("apng", self.apng_cb, False), ("sheet", self.sheet_cb, False),
+                                     ("open", self.open_cb, True)):
+                cb.setChecked(s.value(key, default, bool))
+            self.bg_combo.setCurrentText(s.value("bg", BACKGROUNDS[0], str))
+            last = s.value("atlas", "", str)
+            if last and Path(last).exists():
+                self.path_edit.setText(last)
+                QTimer.singleShot(0, lambda: self.open_path(last))
+
+        def closeEvent(self, e):
+            self.cancel_export()
+            if self.thread:
+                self.thread.wait(5000)
+            s = self.settings
+            s.setValue("out", self.out_edit.text())
+            s.setValue("scale", self.scale_spin.value())
+            s.setValue("pad", self.pad_spin.value())
+            for key, cb in (("global", self.global_cb), ("folders", self.folders_cb),
+                            ("apng", self.apng_cb), ("sheet", self.sheet_cb), ("open", self.open_cb)):
+                s.setValue(key, cb.isChecked())
+            s.setValue("bg", self.bg_combo.currentText())
+            s.setValue("atlas", self.path_edit.text())
+            super().closeEvent(e)
+
+        def dragEnterEvent(self, e):
+            if e.mimeData().hasUrls():
+                e.acceptProposedAction()
+
+        def dropEvent(self, e):
+            urls = e.mimeData().urls()
+            if urls:
+                self.open_path(urls[0].toLocalFile())
+
+        # ---- loading --------------------------------------------------------------
+        def browse_atlas(self):
+            d = QFileDialog.getExistingDirectory(self, "Choose atlas folder", self.path_edit.text())
+            if d:
+                self.open_path(d)
+
+        def path_edited(self):
+            text = self.path_edit.text().strip().strip('"')
+            if text and (not self.atlas_folders or str(Path(text)) != getattr(self, "_root", "")):
+                self.open_path(text)
+
+        def open_path(self, text):
+            text = text.strip().strip('"')
+            if not text:
+                return
+            p = Path(text)
+            if p.is_file():
+                p = p.parent
+            if not p.is_dir():
+                self.statusBar().showMessage(f"Not a folder: {p}")
+                return
+            found = find_atlases(p)
+            if not found:
+                QMessageBox.warning(self, "No atlas found", f"No Animation.json found under\n{p}")
+                return
+            self.path_edit.setText(str(p))
+            self._root = str(p)
+            self.atlas_folders = found
+            self.atlas_combo.blockSignals(True)
+            self.atlas_combo.clear()
+            for f in found:
+                self.atlas_combo.addItem(str(f.relative_to(p)) if f != p else f.name, str(f))
+            self.atlas_combo.blockSignals(False)
+            self.atlas_combo.setVisible(len(found) > 1)
+            if not self.out_edit.text():
+                self.out_edit.setText(str(p / "export"))
+            self.atlas = None
+            self.reload_atlas()
+
+        def reload_atlas(self, keep=False):
+            if not self.atlas_folders:
+                return
+            ticked = {self.anims[i].name for i in self.checked_indices()} if keep and self.anims else None
+            folder = self.atlas_folders[max(0, self.atlas_combo.currentIndex())]
+            self.stop_preview()
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                if self.atlas is None or self.atlas.folder != folder \
+                        or self._rot != self.rot_cb.isChecked():
+                    self.atlas = Atlas(folder, rot_cw=self.rot_cb.isChecked())
+                    self._rot = self.rot_cb.isChecked()
+                    self.fps_spin.setValue(int(self.atlas.fps or 24))
+                self.anims = discover(self.atlas, placement=["auto", "use", "ignore"][
+                    self.place_combo.currentIndex()])
+            except (Exception, SystemExit) as ex:
+                self.atlas, self.anims = None, []
+                QMessageBox.critical(self, "Could not load atlas", str(ex))
+            finally:
+                QApplication.restoreOverrideCursor()
+            self.draws.clear()
+            self.bounds.clear()
+            self.frame_cache.clear()
+            self.fill_tree(ticked)
+            if self.atlas:
+                self.statusBar().showMessage(f"{len(self.anims)} animation(s) found in {folder}")
+
+        def fill_tree(self, ticked=None):
+            self.tree.blockSignals(True)
+            self.tree.clear()
+            folders = {}
+            for i, a in enumerate(self.anims):
+                parts = safe(a.name).split("/")
+                parent = self.tree.invisibleRootItem()
+                for k in range(len(parts) - 1):
+                    key = tuple(parts[:k + 1])
+                    if key not in folders:
+                        it = QTreeWidgetItem(parent, [parts[k], ""])
+                        it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable
+                                    | Qt.ItemFlag.ItemIsAutoTristate)
+                        it.setCheckState(0, Qt.CheckState.Unchecked)
+                        it.setExpanded(True)
+                        folders[key] = it
+                    parent = folders[key]
+                leaf = QTreeWidgetItem(parent, [parts[-1], str(a.end - a.start)])
+                leaf.setFlags(leaf.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                on = a.default if ticked is None else a.name in ticked
+                leaf.setCheckState(0, Qt.CheckState.Checked if on else Qt.CheckState.Unchecked)
+                leaf.setData(0, IDX, i)
+                leaf.setTextAlignment(1, Qt.AlignmentFlag.AlignRight)
+            self.tree.blockSignals(False)
+            self.apply_filter()
+            self.update_count()
+            first = next((l for l in self.leaves() if l.checkState(0) == Qt.CheckState.Checked),
+                         next(iter(self.leaves()), None))
+            if first:
+                self.tree.setCurrentItem(first)
+            else:
+                self.current_changed(None)
+
+        # ---- tree helpers ---------------------------------------------------------
+        def leaves(self, root=None):
+            root = root or self.tree.invisibleRootItem()
+            for i in range(root.childCount()):
+                c = root.child(i)
+                if c.childCount():
+                    yield from self.leaves(c)
+                else:
+                    yield c
+
+        def checked_indices(self):
+            return [l.data(0, IDX) for l in self.leaves() if l.checkState(0) == Qt.CheckState.Checked]
+
+        def _bulk(self, fn):
+            self.tree.blockSignals(True)
+            for l in self.leaves():
+                if not l.isHidden():
+                    l.setCheckState(0, fn(l))
+            self.tree.blockSignals(False)
+            self.tree.viewport().update()
+            self.items_changed()
+
+        def set_all(self, state):
+            self._bulk(lambda l: Qt.CheckState.Checked if state else Qt.CheckState.Unchecked)
+
+        def invert(self):
+            self._bulk(lambda l: Qt.CheckState.Unchecked if l.checkState(0) == Qt.CheckState.Checked
+                       else Qt.CheckState.Checked)
+
+        def recommended(self):
+            self._bulk(lambda l: Qt.CheckState.Checked if self.anims[l.data(0, IDX)].default
+                       else Qt.CheckState.Unchecked)
+
+        def toggle_expand(self):
+            root = self.tree.invisibleRootItem()
+            tops = [root.child(i) for i in range(root.childCount()) if root.child(i).childCount()]
+            expand = not all(t.isExpanded() for t in tops)
+            for t in tops:
+                t.setExpanded(expand)
+
+        def apply_filter(self):
+            term = self.filter.text().strip().casefold()
+
+            def visit(item):
+                if not item.childCount():
+                    vis = not term or term in self.full_name(item).casefold()
+                    item.setHidden(not vis)
+                    return vis
+                vis = any([visit(item.child(i)) for i in range(item.childCount())])
+                item.setHidden(not vis)
+                if term and vis:
+                    item.setExpanded(True)
+                return vis
+
+            root = self.tree.invisibleRootItem()
+            for i in range(root.childCount()):
+                visit(root.child(i))
+
+        @staticmethod
+        def full_name(item):
+            parts = []
+            while item is not None:
+                parts.append(item.text(0))
+                item = item.parent()
+            return "/".join(reversed(parts))
+
+        def items_changed(self, *_):
+            self.update_count()
+            self.refresh_canvas()
+            self.show_frame()
+
+        def update_count(self):
+            idx = self.checked_indices()
+            frames = sum(self.anims[i].end - self.anims[i].start for i in idx)
+            self.count_label.setText(f"{len(idx)} of {len(self.anims)} selected · {frames} frames")
+            self.export_btn.setEnabled(bool(idx) and self.thread is None)
+
+        # ---- preview --------------------------------------------------------------
+        def get_draws(self, i):
+            if i not in self.draws:
+                QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+                try:
+                    self.draws[i] = build_draws(self.atlas, self.anims[i])
+                    self.bounds[i] = [self.atlas.draws_bounds(d) for d in self.draws[i]]
+                finally:
+                    QApplication.restoreOverrideCursor()
+            return self.draws[i]
+
+        def current_changed(self, item, _=None):
+            self.cur = item.data(0, IDX) if item is not None else None
+            self.frame_cache.clear()
+            if self.cur is None:
+                self.stop_preview()
+                self.preview.set_image(None)
+                self.slider.setRange(0, 0)
+                self.frame_label.setText("–")
+                return
+            n = len(self.get_draws(self.cur))
+            self.slider.blockSignals(True)
+            self.slider.setRange(0, max(0, n - 1))
+            self.slider.setValue(0)
+            self.slider.blockSignals(False)
+            self.refresh_canvas()
+            self.show_frame()
+            self.start_preview()
+
+        def refresh_canvas(self):
+            self.frame_cache.clear()
+            self.canvas = None
+            if self.cur is None or self.atlas is None:
+                return
+            self.get_draws(self.cur)
+            if self.global_cb.isChecked():
+                idx = set(self.checked_indices()) | {self.cur}
+                for i in idx:
+                    self.get_draws(i)
+                b = union_bounds([x for i in idx for x in self.bounds[i]])
+            else:
+                b = union_bounds(self.bounds[self.cur])
+            if b:
+                self.canvas = canvas_for(b, self.scale_spin.value(), self.pad_spin.value())
+
+        def show_frame(self, *_):
+            if self.cur is None or self.canvas is None:
+                self.preview.set_image(None)
+                return
+            i = self.slider.value()
+            key = (self.cur, i)
+            if key not in self.frame_cache:
+                W, H, ox, oy = self.canvas
+                self.frame_cache[key] = self.atlas.render(
+                    self.draws[self.cur][i], W, H, ox, oy, self.scale_spin.value())
+            self.preview.set_image(self.frame_cache[key])
+            self.frame_label.setText(f"{i + 1}/{self.slider.maximum() + 1}  ·  "
+                                     f"{self.canvas[0]}×{self.canvas[1]}")
+
+        def options_changed(self, *_):
+            self.refresh_canvas()
+            self.show_frame()
+
+        def next_frame(self):
+            if self.slider.maximum() > 0:
+                self.slider.setValue((self.slider.value() + 1) % (self.slider.maximum() + 1))
+
+        def start_preview(self):
+            self.timer.start(max(1, round(1000 / self.fps_spin.value())))
+            self.play_btn.setText("Pause")
+
+        def stop_preview(self):
+            self.timer.stop()
+            self.play_btn.setText("Play")
+
+        def toggle_play(self):
+            self.stop_preview() if self.timer.isActive() else self.start_preview()
+
+        def fps_changed(self, v):
+            if self.timer.isActive():
+                self.timer.start(max(1, round(1000 / v)))
+
+        # ---- export ---------------------------------------------------------------
+        def browse_out(self):
+            d = QFileDialog.getExistingDirectory(self, "Output folder", self.out_edit.text())
+            if d:
+                self.out_edit.setText(d)
+
+        def start_export(self):
+            idx = self.checked_indices()
+            out = self.out_edit.text().strip()
+            if not idx or self.atlas is None:
+                return
+            if not out:
+                QMessageBox.information(self, "Output folder", "Choose an output folder first.")
+                return
+            anims = [self.anims[i] for i in idx]
+            opts = dict(scale=self.scale_spin.value(), pad=self.pad_spin.value(),
+                        global_bounds=self.global_cb.isChecked(),
+                        keep_folders=self.folders_cb.isChecked(),
+                        apng=self.apng_cb.isChecked(), sheet=self.sheet_cb.isChecked(),
+                        fps=self.fps_spin.value())
+            self.log.clear()
+            self.log.appendPlainText(f"Exporting {len(anims)} animation(s) to {out}")
+            self.bar.setValue(0)
+            self.set_busy(True)
+            self.worker = ExportWorker(self.atlas, anims, Path(out), opts)
+            self.thread = QThread()
+            self.worker.moveToThread(self.thread)
+            self.thread.started.connect(self.worker.run)
+            self.worker.log.connect(self.log.appendPlainText)
+            self.worker.progress.connect(self.on_progress)
+            self.worker.finished.connect(self.on_finished)
+            self.thread.start()
+
+        def on_progress(self, done, total):
+            self.bar.setMaximum(total)
+            self.bar.setValue(done)
+
+        def on_finished(self, n, err):
+            self.thread.quit()
+            self.thread.wait()
+            cancelled = self.worker._cancel
+            self.thread = self.worker = None
+            self.set_busy(False)
+            if err:
+                self.log.appendPlainText(err)
+                QMessageBox.critical(self, "Export failed", err.strip().splitlines()[-1])
+                return
+            self.log.appendPlainText(f"{'Stopped after' if cancelled else 'Done:'} {n} frames written.")
+            self.statusBar().showMessage(f"{n} frames written to {self.out_edit.text()}")
+            if not cancelled and self.open_cb.isChecked():
+                QDesktopServices.openUrl(QUrl.fromLocalFile(self.out_edit.text()))
+
+        def cancel_export(self):
+            if self.worker:
+                self.worker.cancel()
+
+        def set_busy(self, busy):
+            self.export_btn.setEnabled(not busy and bool(self.checked_indices()))
+            self.cancel_btn.setEnabled(busy)
+            self.tree.setEnabled(not busy)
+
+
+    app = QApplication.instance() or QApplication(sys.argv[:1])
+    win = MainWindow()
+    win.show()
+    if initial:
+        win.open_path(initial)
+    return win, app
+
+
+
+def run_gui(initial=None):
+    """Open the PyQt6 window (needs: pip install PyQt6)."""
+    try:
+        import PyQt6  # noqa: F401
+    except ImportError:
+        raise SystemExit("The GUI needs PyQt6:  pip install PyQt6")
+    win, app = _build_gui(initial)
+    sys.exit(app.exec())
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    ap = argparse.ArgumentParser(
+        description="Rebuild Animate texture-atlas animations into frame PNGs. "
+                    "Run with no arguments to open the GUI.")
+    ap.add_argument("input", nargs="?",
+                    help="atlas folder, or a parent folder to search recursively")
     ap.add_argument("-o", "--out", default="out", help="output folder (default: out)")
+    ap.add_argument("--gui", action="store_true", help="open the GUI (optionally on `input`)")
     ap.add_argument("--list", action="store_true", help="list animations and exit")
-    ap.add_argument("--only", nargs="+", help="only animations whose name contains one of these")
+    ap.add_argument("--all", action="store_true",
+                    help="also export helper/part symbols (Symbol N, _MISC/..., labels, whole timeline)")
+    ap.add_argument("--only", nargs="+",
+                    help="only animations whose name contains one of these (searches everything)")
     ap.add_argument("--whole", action="store_true", help="export the whole main timeline as one animation")
     ap.add_argument("--symbol", help="export a specific symbol's timeline by name")
-    ap.add_argument("--frames", action="store_true", help="also save individual frame PNGs")
+    ap.add_argument("--frames", action="store_true", help=argparse.SUPPRESS)  # legacy no-op
     ap.add_argument("--scale", type=float, default=1.0, help="output scale (default 1.0)")
     ap.add_argument("--pad", type=int, default=2, help="padding around frames in px (default 2)")
+    ap.add_argument("--flat", action="store_true", help="don't mirror library folders in the output")
+    ap.add_argument("--apng", action="store_true", help="also write an animated PNG per animation")
+    ap.add_argument("--sheet", action="store_true", help="also write a sprite sheet + JSON per animation")
+    ap.add_argument("--fps", type=int, help="fps for --apng / --sheet (default: from the atlas)")
     bounds = ap.add_mutually_exclusive_group()
     bounds.add_argument("--global-bounds", dest="global_bounds", action="store_true",
                         help="use one cell size/origin for all animations (default)")
@@ -560,12 +1286,20 @@ def main():
                         action="store_false",
                         help="fit each animation to its own bounds (may require offsets)")
     ap.set_defaults(global_bounds=True)
+    ap.add_argument("--placement", choices=["auto", "use", "ignore"], default="auto",
+                    help="apply each symbol's main-timeline position? 'auto' ignores it when the "
+                         "main timeline is just a stage layout (default)")
     ap.add_argument("--rot-cw", action="store_true",
                     help="flip the un-rotation direction if rotated sprites come out sideways")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+
+    if args.gui or not argv or not args.input:
+        if argv and not args.gui and not args.input:
+            ap.error("an input folder is required for command-line use (or run with no arguments for the GUI)")
+        return run_gui(args.input)
 
     root = Path(args.input)
-    found = sorted({p.parent for p in root.rglob("Animation.json")})
+    found = find_atlases(root)
     if not found:
         raise SystemExit("No Animation.json found under that path.")
     out = Path(args.out)
