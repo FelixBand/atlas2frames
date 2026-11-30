@@ -620,7 +620,7 @@ def _build_gui(initial=None):
                                  QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
                                  QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
                                  QPlainTextEdit, QProgressBar, QPushButton, QSlider,
-                                 QSpinBox, QSplitter, QToolButton, QTreeWidget,
+                                 QScrollArea, QSpinBox, QSplitter, QStyleFactory, QToolButton, QTreeWidget,
                                  QTreeWidgetItem, QVBoxLayout, QWidget)
 
     IDX = Qt.ItemDataRole.UserRole
@@ -632,7 +632,7 @@ def _build_gui(initial=None):
 
         def __init__(self):
             super().__init__()
-            self.setMinimumSize(280, 280)
+            self.setMinimumSize(160, 160)
             self.pix = None
             self.bg = "Checkerboard"
             tile = QPixmap(16, 16)
@@ -703,7 +703,9 @@ def _build_gui(initial=None):
         def __init__(self):
             super().__init__()
             self.setWindowTitle("Atlas to Frames")
-            self.resize(1100, 740)
+            avail = QApplication.primaryScreen().availableGeometry()
+            self.resize(min(1100, int(avail.width() * 0.9)), min(740, int(avail.height() * 0.85)))
+            self.setMinimumSize(640, 440)
             self.setAcceptDrops(True)
             self.settings = QSettings("atlas2frames", "gui")
 
@@ -743,6 +745,9 @@ def _build_gui(initial=None):
             self.filter.setClearButtonEnabled(True)
             self.filter.textChanged.connect(self.apply_filter)
             self.tree = QTreeWidget()
+            self._tree_style = QStyleFactory.create("Fusion")   # native style may hide item checkboxes on macOS
+            if self._tree_style is not None:
+                self.tree.setStyle(self._tree_style)
             self.tree.setHeaderLabels(["Animation", "Frames"])
             self.tree.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
             self.tree.header().setStretchLastSection(False)
@@ -752,7 +757,7 @@ def _build_gui(initial=None):
             btns = {}
             row = QHBoxLayout()
             for text, fn in (("All", lambda: self.set_all(True)), ("None", lambda: self.set_all(False)),
-                             ("Invert", self.invert), ("Recommended", self.recommended)):
+                             ("Invert", self.invert), ("Defaults", self.recommended)):
                 b = QPushButton(text)
                 b.clicked.connect(fn)
                 row.addWidget(b)
@@ -779,6 +784,7 @@ def _build_gui(initial=None):
             self.play_btn.setText("Pause")
             self.play_btn.clicked.connect(self.toggle_play)
             self.slider = QSlider(Qt.Orientation.Horizontal)
+            self.slider.setMinimumWidth(80)
             self.slider.valueChanged.connect(self.show_frame)
             self.frame_label = QLabel("–")
             self.fps_spin = QSpinBox()
@@ -852,7 +858,7 @@ def _build_gui(initial=None):
 
             self.log = QPlainTextEdit()
             self.log.setReadOnly(True)
-            self.log.setMaximumHeight(110)
+            self.log.setMaximumHeight(70)
             self.log.setPlaceholderText("Log")
 
             right = QWidget()
@@ -860,7 +866,13 @@ def _build_gui(initial=None):
             rv.setContentsMargins(0, 0, 0, 0)
             rv.addWidget(self.preview, 1)
             rv.addLayout(ctl)
-            rv.addWidget(opts)
+            scroll = QScrollArea()
+            scroll.setWidget(opts)
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            scroll.setMinimumHeight(110)
+            rv.addWidget(scroll)
 
             split = QSplitter()
             split.addWidget(left)
